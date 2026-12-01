@@ -1,7 +1,6 @@
 package be.dnsbelgium.mercator.pipeline.queue;
 
 import be.dnsbelgium.mercator.pipeline.config.PipelineProperties;
-import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Profile;
@@ -49,70 +48,13 @@ public class CrawlTaskDispatcher {
     private final JdbcClient jdbcClient;
     private final List<String> modules;
     private final String fanOutSql;
-    private final PipelineProperties properties;
 
-  public CrawlTaskDispatcher(@Qualifier("queueJdbcClient") JdbcClient queueJdbcClient,
+    public CrawlTaskDispatcher(@Qualifier("queueJdbcClient") JdbcClient queueJdbcClient,
                                PipelineProperties properties) {
         this.jdbcClient = queueJdbcClient;
         this.modules = List.copyOf(properties.getQueue().getCrawlerModules());
         this.fanOutSql = buildFanOutSql(this.modules);
         log.info("CrawlTaskDispatcher fans out to modules {}", modules);
-        this.properties = properties;
-  }
-
-    @PostConstruct
-    public void init() {
-        log.info("createTables={}", properties.getQueue().isCreateTables());
-        if (properties.getQueue().isCreateTables()) {
-
-            jdbcClient.sql("""
-            create table if not exists visit_requests (
-                visit_id       varchar,
-                domain_name    varchar(255) not null,
-                dispatch_id    varchar(36),
-                dispatched_at  timestamptz
-            )
-        """).update();
-
-            jdbcClient.sql("""
-            create table if not exists crawl_tasks (
-                visit_id            varchar not null,
-                domain_name         varchar(255) not null,
-                crawler_module      varchar(100) not null,
-                reservation_id      varchar(100),
-                reserved_by         varchar(100),
-                reserved_at         timestamptz,
-                finished_at         timestamptz,
-                status              varchar(100),
-                attempts            int default 0
-            )
-        """).update();
-
-            // Migration for databases created before finished_atp existed (the
-            // "create table if not exists" above is a no-op there). Nullable, no default:
-            // a metadata-only change in Postgres, idempotent, safe on every start.
-            jdbcClient.sql("alter table crawl_tasks add column if not exists finished_at timestamptz").update();
-
-            // DatabaseItemSource.acknowledge() looks rows up by exactly this key (up to batch-size ids
-            // per call); without an index every ack would scan the whole table. Safe to drop on its own.
-            jdbcClient.sql("create index if not exists idx_crawl_tasks_module_visit "
-                + "on crawl_tasks (crawler_module, visit_id)").update();
-
-            // Partial indexes stay tiny (only live PENDING/RESERVED rows, not the millions of DONE ones).
-            // Without the first, polling an empty queue walks every DONE row of the module (~80 s on prod).
-            // Not CONCURRENTLY here (needs autocommit); on a big live table create them by hand first.
-            jdbcClient.sql("create index if not exists idx_crawl_tasks_pending "
-                + "on crawl_tasks (crawler_module, visit_id) where status = 'PENDING'").update();
-            // Serves the LeaseReaper (expired RESERVED leases).
-            jdbcClient.sql("create index if not exists idx_crawl_tasks_reserved "
-                + "on crawl_tasks (reserved_at) where status = 'RESERVED'").update();
-
-            // The table is update-heavy (PENDING -> RESERVED -> DONE): vacuum/analyze sooner than the
-            // 20%/10% defaults so dead tuples and planner statistics don't go stale.
-            jdbcClient.sql("alter table crawl_tasks set (autovacuum_vacuum_scale_factor = 0.02, "
-                + "autovacuum_analyze_scale_factor = 0.02)").update();
-            log.info("Queue tables verified");
-        }
     }
 
     /**
@@ -142,8 +84,8 @@ public class CrawlTaskDispatcher {
                 .map(m -> "('" + m + "')")
                 .collect(Collectors.joining(", "));
         return """
-                insert into crawl_tasks (visit_id, domain_name, crawler_module, status)
-                select vr.visit_id, vr.domain_name, m.module, 'PENDING'
+                insert into crawl_tasks (visit_id, domain_name, crawler_module)
+                select vr.visit_id, vr.domain_name, m.module
                 from   visit_requests vr
                 cross join (values %s) as m(module)
                 where  vr.dispatch_id = :token
